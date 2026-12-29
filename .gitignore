@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+lot_state.json
+lot_state.json.lock
+*.tmp
+history.csv
+decisions.csv
