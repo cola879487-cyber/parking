@@ -26,7 +26,7 @@
     help / q
 
 繳費機：另外開一個終端機，在同一個資料夾執行  python pay_station.py
-        駕駛輸入車牌、投錢付款；付清後，正在出口等待的車會自動放行 (不用再輸入 pay)。
+        駕駛輸入車牌、投錢付款。付款只會更新金額，不會開欄杆；車到出口被掃描、比對通過才開閘。
 
 攝像頭視窗按鍵：  s=立刻掃描   b=重新校正空車道   q=離開
 開機時車道要是空的 (程式會拍下空車道當基準)。辨識失敗只會顯示提醒，不會卡住；
@@ -628,6 +628,7 @@ class ParkingSystem:
         self.default_lane = default_lane
         self.pending_exit: dict[str, float] = {}   # 正在出口等繳費的車牌
         self.last_quote: Optional[str] = None
+        self._ready: list[str] = []                 # 剛付清、等著車輛重新掃描出場的車牌
         self.quit_requested = False
 
     # ── 掃描或輸入的車牌 → 進場 / 出場 ──
@@ -731,16 +732,21 @@ class ParkingSystem:
             log.info("💰 已收款 NT$%d (%s)", amount, plate)
         else:
             log.info("%s 目前不需繳費", plate)
-        if plate in self.pending_exit:  # 車已在出口等著 → 收款後立刻放行
-            d = self._finish_exit(plate, "manual")
-            self._log(d, OUT)
-            return d
-        log.info("已繳費，請於 %d 分鐘內由出口離場", self.lot.rules.grace_minutes)
+        # 收款只更新金額，不開欄杆。車要在出口再掃描一次、比對通過 (應繳為 0) 才會開閘。
+        if plate in self.pending_exit:      # 車正停在出口等著 → 通知可以重新掃描
+            self.pending_exit.pop(plate, None)
+            self._ready.append(plate)
+        else:
+            log.info("已繳費，請於 %d 分鐘內由出口離場 (到出口會再掃描比對)", self.lot.rules.grace_minutes)
         return None
 
     def poll_pending(self) -> list:
-        """在出口等繳費的車，如果已經在別處 (繳費機) 付清了，就自動放行。回傳這次放行的結果。"""
-        done = []
+        """在出口等繳費的車，如果已經付清了 (繳費機或櫃檯)，就提示可以重新掃描。
+
+        只是通知，**不會開欄杆**：付款只改金額，車輛要在出口重新掃描、比對通過才開閘。
+        回傳這次剛付清的車牌 (攝像頭模式用來讓下一次偵測重新掃描)。
+        """
+        ready, self._ready = self._ready, []
         for plate, since in list(self.pending_exit.items()):
             if time.monotonic() - since > 600:            # 等超過 10 分鐘，車應該已經離開了
                 self.pending_exit.pop(plate, None)
@@ -750,13 +756,12 @@ class ParkingSystem:
             except LotError:                              # 紀錄已被刪除
                 self.pending_exit.pop(plate, None)
                 continue
-            if q.due == 0:
-                d = self._finish_exit(plate, "kiosk", q)
-                if not d.allow:                           # 欄杆故障：交給人處理，不要一直重試
-                    self.pending_exit.pop(plate, None)
-                self._log(d, OUT)
-                done.append(d)
-        return done
+            if q.due == 0:                                # 在繳費機付清了
+                self.pending_exit.pop(plate, None)
+                ready.append(plate)
+        for plate in ready:
+            log.info("💰 %s 已付清，請讓車輛重新掃描出場 (手動模式請輸入 out %s)", plate, plate)
+        return ready
 
     def show_fee(self, plate: str):
         try:
@@ -873,8 +878,8 @@ def run_camera(cfg: Config, system: ParkingSystem, lane: str, operator: Operator
                 audit.write("RECALIBRATE", detail=f"[{lane}]")
 
             now = time.monotonic()
-            for paid_decision in system.poll_pending():    # 繳費機付清後，出口的車自動放行
-                show(paid_decision)
+            if system.poll_pending():      # 出口等繳費的車已付清 → 下一次偵測會重新掃描，比對通過才開閘
+                armed = True
             d: Optional[Decision] = None
             try:
                 typed = operator.poll()
